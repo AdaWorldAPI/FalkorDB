@@ -610,6 +610,49 @@ class testConstraintNodes():
         drop_unique_node_constraint(self.g, "Widget", "alpha", "zulu")
         self.env.assertEqual(len(widget_constraints()), 0)
 
+    def test10_unique_constraint_empty_or_whitespace_value(self):
+        # regression test (crash): a UNIQUE constraint whose constrained
+        # string value is empty or whitespace-only used to segfault the server
+        # during write-commit enforcement. RediSearch stores such a value as an
+        # empty, non-matchable TAG token, so the "find myself in the index"
+        # iterator in EnforceUniqueEntity returned NULL and the result was
+        # dereferenced (the guarding ASSERT is compiled out in release builds).
+        # see src/constraint/unique_constraint.c
+        g = self.g
+
+        # fresh label, isolated from the rest of the suite
+        create_unique_node_constraint(g, 'Blank', 'id', sync=True)
+
+        # none of these constrained values round-trip through the RediSearch
+        # TAG index (empty/all-whitespace normalize to an empty token; leading/
+        # trailing whitespace is trimmed so the raw query token no longer
+        # matches the stored, trimmed tag). before the fix any one of them
+        # crashed the server on commit
+        vals = ["''", "' '", "'  '", "'\t'", "'\n'", "' abc'", "'abc '", "'  abc  '"]
+        for val in vals:
+            g.query(f"CREATE (n:Blank) SET n.id = {val}")
+
+        # server survived and keeps serving queries
+        res = g.query("MATCH (n:Blank) RETURN count(n)")
+        self.env.assertEqual(res.result_set[0][0], len(vals))
+
+        # a normal value is still enforced: a genuine duplicate is rejected
+        g.query("CREATE (n:Blank) SET n.id = 'unique-val'")
+        try:
+            g.query("CREATE (n:Blank) SET n.id = 'unique-val'")
+            self.env.assertTrue(False) # should not reach
+        except ResponseError as e:
+            self.env.assertContains("unique constraint violation", str(e))
+
+        # async-creation path: build a constraint over a graph that ALREADY
+        # contains an empty-valued node - enforcement runs on the indexer
+        # thread and used to crash there too
+        g.query("CREATE (n:Blank2) SET n.id = ''")
+        g.query("CREATE (n:Blank2) SET n.id = 'x'")
+        create_unique_node_constraint(g, 'Blank2', 'id', sync=True)
+        res = g.query("MATCH (n:Blank2) RETURN count(n)")
+        self.env.assertEqual(res.result_set[0][0], 2)
+
 class testConstraintEdges():
     def __init__(self):
         self.env, self.db = Env()
@@ -1201,6 +1244,56 @@ class testConstraintReplication():
         result = self.g.ro_query(q).result_set
         replica_result = replica.ro_query(q).result_set
         self.env.assertEqual(replica_result, result)
+
+    def test_03_dropped_while_validating_is_not_reannounced(self):
+        # a constraint dropped while its background validation is still
+        # running must not come back on the replica: validation used to mark
+        # the dropped constraint ACTIVE and re-announce it (#4150)
+        # own graph, so constraints left by earlier tests don't interfere
+        graph_id = 'dropped_while_validating'
+        self.source.delete(graph_id)
+        g = self.db.select_graph(graph_id)
+        replica = Graph(self.replica, graph_id)
+
+        # sanitizer builds are an order of magnitude slower, a smaller graph
+        # still keeps validation running when the DROP lands
+        n_nodes = 100000 if SANITIZER else 1000000
+        n_edges = 50000  if SANITIZER else 500000
+        g.query(f"UNWIND range(0, {n_nodes}) AS x CREATE (:Dropped {{k: x}})")
+        g.query(f"UNWIND range(0, {n_edges}) AS x CREATE ()-[:Dropped {{k: x}}]->()")
+        self.source.execute_command("WAIT", 1, 0)
+
+        cases = (
+            (create_mandatory_node_constraint, drop_mandatory_node_constraint),
+            (create_unique_node_constraint,    drop_unique_node_constraint),
+            (create_mandatory_edge_constraint, drop_mandatory_edge_constraint),
+            (create_unique_edge_constraint,    drop_unique_edge_constraint))
+
+        marker = 0
+        for create, drop in cases:
+            # nothing between the create and the drop, no status check either:
+            # a mandatory constraint validates in tens of milliseconds, a slow
+            # query in between could let it finish and fail the check. if the
+            # drop still loses that race the case passes without covering the
+            # abort, it can't fail. the unique cases wait on their index, the
+            # window there is seconds
+            create(g, 'Dropped', 'k')
+            drop(g, 'Dropped', 'k')
+            self.env.assertEqual(len(list_constraints(g)), 0)
+
+            # the indexer is a single worker draining a FIFO queue, the aborted
+            # validation is queued ahead of anything created from now on, and
+            # the dropped constraint used to be announced again when it ran.
+            # an index on a fresh label is populated by that same worker, so
+            # once it is operational the aborted validation, and any
+            # re-announce, are done
+            create_node_range_index(g, f'Marker{marker}', 'v', sync=True)
+            marker += 1
+            self.source.execute_command("WAIT", 1, 0)
+
+            self.env.assertEqual(len(list_constraints(g)), 0)
+            self.env.assertEqual(len(list_constraints(replica)), 0)
+
 
 class testConstraintAOF():
     def __init__(self):

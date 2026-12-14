@@ -6,11 +6,15 @@
 #include "RG.h"
 #include "effects.h"
 #include "effects_internal.h"
+#include "writers/effects_writer.h"
+#include "../util/wire_string.h"
 #include "../graph/graph_hub.h"
 
 #include <stdio.h>
 
 // add a constraint deletion effect to buffer
+//
+// forwards to the version's writer; see writers/effects_writer.h
 void EffectsBuffer_AddDropConstraintEffect
 (
 	EffectsBuffer *buff,          // effect buffer
@@ -22,32 +26,8 @@ void EffectsBuffer_AddDropConstraintEffect
 	const char **attrs,           // constrained attribute names
 	uint8_t n                     // number of constrained attributes
 ) {
-	//--------------------------------------------------------------------------
-	// effect format:
-	// effect type
-	// constraint type
-	// entity type
-	// label id
-	// label name
-	// attribute count
-	// (attribute id, attribute name) pairs
-	//--------------------------------------------------------------------------
-
-	EffectType eff_t = EFFECT_DROP_CONSTRAINT ;
-	EffectsBuffer_WriteBytes (&eff_t, sizeof (eff_t), buff) ;
-
-	EffectsBuffer_WriteBytes (&ct, sizeof (ct), buff) ;
-	EffectsBuffer_WriteBytes (&et, sizeof (et), buff) ;
-	EffectsBuffer_WriteBytes (&label_id, sizeof (label_id), buff) ;
-	EffectsBuffer_WriteString (label, buff) ;
-
-	EffectsBuffer_WriteBytes (&n, sizeof (n), buff) ;
-	for (uint8_t i = 0; i < n; i++) {
-		EffectsBuffer_WriteBytes (attr_ids + i, sizeof (AttributeID), buff) ;
-		EffectsBuffer_WriteString (attrs [i], buff) ;
-	}
-
-	EffectsBuffer_IncEffectCount (buff) ;
+	EffectsBuffer_Writer (buff)->DropConstraint (buff, ct, et, label_id,
+			label, attr_ids, attrs, n) ;
 }
 
 // process DropConstraint effect
@@ -77,13 +57,28 @@ bool ApplyDropConstraint
 	int label_id ;
 	fread_assert (&label_id, sizeof (label_id), stream) ;
 
-	size_t l ;
-	fread_assert (&l, sizeof (l), stream) ;
-	char label [l] ;
-	fread_assert (label, l, stream) ;
+	// BOUNDED. This used to be `size_t l; fread_assert(&l,...); char label[l];`
+	// - a stack array sized by a length off the wire, read with a macro whose
+	// ASSERT compiles to nothing in release. See ReadWireString.
+	char *label = ReadWireString (stream) ;
+	if (label == NULL) {
+		return false ;
+	}
 
 	uint8_t n ;
 	fread_assert (&n, sizeof (n), stream) ;
+
+	// a constraint is identified by its property list, so a drop naming none
+	// cannot name the constraint it means. Schema_GetConstraint would simply
+	// find nothing, which reports a divergence that is really a malformed
+	// record - refused here so the log says which it was.
+	if (n == 0) {
+		RedisModule_Log (NULL, "warning",
+				"GRAPH.EFFECT DROP_CONSTRAINT on '%s' names no properties",
+				label) ;
+		rm_free (label) ;
+		return false ;
+	}
 
 	AttributeID attr_ids [n] ;
 	char *props [n] ;
@@ -117,6 +112,8 @@ bool ApplyDropConstraint
 	for (uint8_t i = 0; i < n; i++) {
 		rm_free (props [i]) ;
 	}
+
+	rm_free (label) ;
 
 	return result ;
 }

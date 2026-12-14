@@ -13,16 +13,19 @@
 #include "../redismodule.h"
 #include "../util/rwlock.h"
 #include "../util/rmalloc.h"
+#include "../util/redis_gil.h"
 #include "graph_memoryUsage.h"
 #include "../util/thpool/pool.h"
 #include "../errors/errors.h"
 #include "../errors/error_msgs.h"
 #include "../constraint/constraint.h"
+#include "../index/cch_index.h"
 #include "../util/identifier_limits.h"
 #include "../commands/execution_ctx.h"
 #include "../serializers/graphcontext_type.h"
 
 #include <time.h>
+#include <errno.h>
 #include <pthread.h>
 #include <sys/param.h>
 #include <stdatomic.h>
@@ -156,6 +159,13 @@ static void _CreateRWLocks
 
 	res = pthread_rwlock_init (&gc->rwlock, &attr) ;
 	ASSERT (res == 0) ;
+
+	// writer gate: reader-queries park here while a writer waits for the lock
+	res = pthread_mutex_init (&gc->writer_gate_mutex, NULL) ;
+	ASSERT (res == 0) ;
+	res = pthread_cond_init (&gc->writer_gate_cond, NULL) ;
+	ASSERT (res == 0) ;
+	atomic_init (&gc->writer_gate_waiters, 0) ;
 }
 
 // update graph context hash
@@ -332,6 +342,7 @@ GraphContext *GraphContext_New
 	gc->ref_count   = 0 ;  // no refences
 
 	gc->index_count      = 0 ;  // no indicies
+	gc->cch_indices      = arr_new (CCHIndex *, 0) ;  // no CCH path indices
 	gc->encoding_context = GraphEncodeContext_New () ;
 	gc->decoding_context = GraphDecodeContext_New () ;
 
@@ -416,7 +427,7 @@ void GraphContext_AcquireWriteLock
 int GraphContext_TimeAcquireWriteLock
 (
 	GraphContext *gc,  // graph to lock
-	int timeout_ms     // maximum time in milliseconds to wait for the lock:
+	int64_t timeout_ms // maximum time in milliseconds to wait for the lock:
                        // - timeout_ms < 0 : block until the lock is acquired
                        // - timeout_ms = 0 : non-blocking attempt (try-lock)
                        // - timeout_ms > 0 : wait up to timeout_ms milliseconds
@@ -478,6 +489,154 @@ bool GraphContext_IsWriteLocked
 ) {
 	ASSERT (gc != NULL) ;
 	return gc->writelocked ;
+}
+
+//------------------------------------------------------------------------------
+// writer gate
+//------------------------------------------------------------------------------
+// keeps new reader-queries from acquiring the read lock while a writer on this
+// graph is waiting for the write lock, so readers can't slip in during the
+// writer's GIL hand-off and starve it. state is per-graph, so this never
+// couples writers / readers across different graphs
+
+// mark that a writer has begun waiting for the write lock on this graph
+void GraphContext_WriterGateEnter
+(
+	GraphContext *gc
+) {
+	ASSERT (gc != NULL) ;
+
+	pthread_mutex_lock (&gc->writer_gate_mutex) ;
+	// bump the waiter count; > 0 engages the gate. an overlapping waiter (e.g. a
+	// query writer and the indexer both waiting for this graph's write lock) just
+	// raises the count so neither clears the gate while the other still waits.
+	// mutated under the mutex (condvar correctness), atomic + release so readers
+	// fast-path past the gate lock-free
+	atomic_fetch_add_explicit (&gc->writer_gate_waiters, 1, memory_order_release) ;
+	pthread_mutex_unlock (&gc->writer_gate_mutex) ;
+}
+
+// mark that the writer finished acquiring the write lock (or gave up) and wake
+// every reader parked at the gate
+void GraphContext_WriterGateLeave
+(
+	GraphContext *gc
+) {
+	ASSERT (gc != NULL) ;
+
+	pthread_mutex_lock (&gc->writer_gate_mutex) ;
+	// drop the waiter count; clear the gate and wake parked readers only once the
+	// LAST waiter leaves, so a writer that is still waiting keeps new readers parked
+	unsigned prev = atomic_fetch_sub_explicit (&gc->writer_gate_waiters, 1,
+			memory_order_acq_rel) ;
+	ASSERT (prev > 0) ;
+	if (prev == 1) {
+		pthread_cond_broadcast (&gc->writer_gate_cond) ;
+	}
+	pthread_mutex_unlock (&gc->writer_gate_mutex) ;
+}
+
+// acquire the graph READ lock for a reader query. first wait out any writer on
+// this graph that is currently acquiring the write lock (the writer gate), so
+// the reader can't slip in during the writer's GIL hand-off and starve it, then
+// acquire the read lock. the gate wait and the lock wait share one deadline, so
+// the total wait never exceeds `timeout_ms`. timeout_ms <= 0 waits indefinitely
+//
+// returns 0 on success, ETIMEDOUT if the deadline elapsed before acquiring, or
+// another errno on unexpected failure
+int GraphContext_TimeAcquireReadLock
+(
+	GraphContext *gc,   // graph to lock
+	int64_t timeout_ms  // max total time to wait, <= 0 to block
+) {
+	ASSERT (gc != NULL) ;
+
+	// fast path: if no writer is currently acquiring the write lock, skip the
+	// gate (mutex + condvar) entirely and acquire the read lock directly, exactly
+	// like a legacy reader. the gate (writer_gate_waiters) is advisory - the rwlock
+	// enforces exclusion - so a reader that races past a writer which raises the
+	// count right after this load is bounded exactly like the poll-interval
+	// hand-off window, and on Linux the rwlock's own writer-preference still blocks
+	// it behind the queued writer. this removes the per-read gate-mutex acquisition
+	// and the redundant condvar wait that otherwise duplicate the rwlock's writer
+	// preference - the overhead that dominates mixed read/write workloads.
+	if (atomic_load_explicit (&gc->writer_gate_waiters, memory_order_acquire) == 0) {
+		int rc = (timeout_ms <= 0)
+			? pthread_rwlock_rdlock (&gc->rwlock)
+			: rwlock_timedrdlock  (&gc->rwlock, timeout_ms) ;
+		if (rc == 0) {
+			gc->writelocked = false ;
+		}
+		return rc ;
+	}
+
+	// no timeout: wait out the gate, then block for the read lock
+	if (timeout_ms <= 0) {
+		pthread_mutex_lock (&gc->writer_gate_mutex) ;
+		while (atomic_load_explicit (&gc->writer_gate_waiters, memory_order_acquire) != 0) {
+			pthread_cond_wait (&gc->writer_gate_cond, &gc->writer_gate_mutex) ;
+		}
+		pthread_mutex_unlock (&gc->writer_gate_mutex) ;
+
+		int rc = pthread_rwlock_rdlock (&gc->rwlock) ;
+		if (rc == 0) {
+			gc->writelocked = false ;
+		}
+		return rc ;
+	}
+
+	// bounded: one absolute deadline shared by the gate wait and the lock wait
+	// (CLOCK_REALTIME is pthread_cond_timedwait's default clock)
+	struct timespec deadline ;
+	clock_gettime (CLOCK_REALTIME, &deadline) ;
+	deadline.tv_sec  += timeout_ms / 1000 ;
+	deadline.tv_nsec += (timeout_ms % 1000) * 1000000 ;
+	if (deadline.tv_nsec >= 1000000000L) {
+		deadline.tv_sec++ ;
+		deadline.tv_nsec -= 1000000000L ;
+	}
+
+	// 1. wait out any pending writer, bounded by the deadline. evaluate the
+	// outcome once, after releasing the mutex, and re-check the predicate:
+	// pthread_cond_timedwait can report ETIMEDOUT in the same wakeup that the
+	// gate cleared, in which case we should proceed rather than spuriously
+	// report a timeout
+	pthread_mutex_lock (&gc->writer_gate_mutex) ;
+	int wait_rc = 0 ;
+	while (atomic_load_explicit (&gc->writer_gate_waiters, memory_order_acquire) != 0 &&
+			wait_rc != ETIMEDOUT) {
+		wait_rc = pthread_cond_timedwait (&gc->writer_gate_cond,
+				&gc->writer_gate_mutex, &deadline) ;
+	}
+	bool gate_timed_out =
+		(atomic_load_explicit (&gc->writer_gate_waiters, memory_order_acquire) != 0 &&
+		 wait_rc == ETIMEDOUT) ;
+	pthread_mutex_unlock (&gc->writer_gate_mutex) ;
+
+	if (gate_timed_out) {
+		return ETIMEDOUT ;
+	}
+
+	// 2. acquire the read lock within the time remaining to the deadline.
+	// measure the remaining budget at nanosecond precision and round a positive
+	// remainder up to whole milliseconds: truncating toward zero would turn a
+	// sub-millisecond budget into 0, which rwlock_timedrdlock treats as a single
+	// non-blocking try - inconsistent with the bounded wait promised here
+	struct timespec now ;
+	clock_gettime (CLOCK_REALTIME, &now) ;
+	int64_t remaining_ns =
+		(int64_t)(deadline.tv_sec - now.tv_sec) * 1000000000L +
+		(deadline.tv_nsec - now.tv_nsec) ;
+	if (remaining_ns <= 0) {
+		return ETIMEDOUT ;
+	}
+	int64_t remaining_ms = (remaining_ns + 999999) / 1000000 ;  // round up
+
+	int rc = rwlock_timedrdlock (&gc->rwlock, remaining_ms) ;
+	if (rc == 0) {
+		gc->writelocked = false ;
+	}
+	return rc ;
 }
 
 // mark graph key as "dirty" for Redis to pick up on
@@ -868,7 +1027,26 @@ Schema *GraphContext_GetSchemaByID
 		_GetNodeSchemas (gc) :
 		_GetRelationSchemas (gc) ;
 
-	ASSERT (id < arr_len (schemas)) ;
+	// RANGE CHECKED, not asserted. This id can arrive from a replication
+	// payload - GRAPH.EFFECT resolves label and relationship ids through here -
+	// and ASSERT compiles to nothing when RG_DEBUG is off, so an out-of-range id
+	// indexed past the end and returned whatever was there. Sometimes NULL,
+	// which refuses correctly; often not, and then a DELETE_NODE naming a label
+	// this replica doesn't have silently deleted the node.
+	//
+	// BOTH HALVES OF THE CONDITION ARE LOAD BEARING. LabelID is signed and the
+	// wire carries it as an i32, so `id < 0` is tested explicitly rather than
+	// left to promotion against an unsigned arr_len - promotion rejects
+	// negatives today by accident of the types on either side, and stops doing
+	// so silently if either changes.
+	//
+	// Rates per id are in testUnknownLabelRefused and in the commit that added
+	// this; they vary with heap layout, which is why this is a bounds check
+	// rather than a filter on values observed to be dangerous.
+	if (id < 0 || (uint64_t)id >= arr_len (schemas)) {
+		return NULL ;
+	}
+
 	return schemas [id] ;
 }
 
@@ -1160,6 +1338,215 @@ void GraphContext_RemoveAttribute
 
 	rm_free (gc->_attributes [id]) ;
 	arr_del (gc->_attributes, id) ;
+}
+
+//------------------------------------------------------------------------------
+// CCH Index API
+//------------------------------------------------------------------------------
+
+// add a CCH path index to the graph context
+// the graph context takes ownership of 'idx'
+void GraphContext_AddCCHIndex
+(
+	GraphContext *gc,  // graph context
+	CCHIndex *idx      // CCH index to add
+) {
+	ASSERT (gc  != NULL) ;
+	ASSERT (idx != NULL) ;
+
+	arr_append (gc->cch_indices, idx) ;
+}
+
+// retrieve the CCH index defined over exactly 'rel_types' and 'weight_attr'
+// returns NULL if no such index exists
+CCHIndex *GraphContext_GetCCHIndex
+(
+	const GraphContext *gc,       // graph context
+	const RelationID *rel_types,  // relationship types the index spans
+	uint n,                       // number of relationship types
+	AttributeID weight_attr       // edge weight attribute
+) {
+	ASSERT (gc != NULL) ;
+
+	uint count = arr_len (gc->cch_indices) ;
+	for (uint i = 0 ; i < count ; i++) {
+		CCHIndex *idx = gc->cch_indices [i] ;
+		if (CCHIndex_Matches (idx, rel_types, n, weight_attr)) {
+			return idx ;
+		}
+	}
+
+	return NULL ;
+}
+
+// returns the number of CCH path indices on the graph context
+uint GraphContext_CCHIndexCount
+(
+	const GraphContext *gc  // graph context
+) {
+	ASSERT (gc != NULL) ;
+	return arr_len (gc->cch_indices) ;
+}
+
+// returns the i-th CCH path index, or NULL if 'i' is out of range
+CCHIndex *GraphContext_GetCCHIndexAt
+(
+	const GraphContext *gc,  // graph context
+	uint i                   // index position
+) {
+	ASSERT (gc != NULL) ;
+	return (i < arr_len (gc->cch_indices)) ? gc->cch_indices [i] : NULL ;
+}
+
+void GraphContext_CCHMarkRelRebuild
+(
+	GraphContext *gc,  // graph context
+	RelationID r       // relationship type mutated
+) {
+	ASSERT (gc != NULL) ;
+
+	uint n = arr_len (gc->cch_indices) ;
+	for (uint i = 0 ; i < n ; i++) {
+		CCHIndex *idx = gc->cch_indices [i] ;
+		if (CCHIndex_CoversRelation (idx, r)) {
+			CCHIndex_MarkDirty (idx, CCH_DIRTY_REBUILD) ;
+		}
+	}
+}
+
+void GraphContext_CCHMarkRelRecustomize
+(
+	GraphContext *gc,  // graph context
+	RelationID r,      // relationship type mutated
+	NodeID u,          // changed edge source node id
+	NodeID v           // changed edge destination node id
+) {
+	ASSERT (gc != NULL) ;
+
+	uint n = arr_len (gc->cch_indices) ;
+	for (uint i = 0 ; i < n ; i++) {
+		CCHIndex *idx = gc->cch_indices [i] ;
+		if (CCHIndex_CoversRelation (idx, r)) {
+			// records the changed arc's endpoints and raises the level to
+			// RECUSTOMIZE -- the scope a future incremental re-customization needs
+			CCHIndex_MarkArcDirty (idx, u, v) ;
+		}
+	}
+}
+
+void GraphContext_CCHMarkRelEdgeAdded
+(
+	GraphContext *gc,  // graph context
+	RelationID r,      // relationship type of the added edge
+	NodeID u,          // added edge source node id
+	NodeID v           // added edge destination node id
+) {
+	ASSERT (gc != NULL) ;
+
+	uint n = arr_len (gc->cch_indices) ;
+	for (uint i = 0 ; i < n ; i++) {
+		CCHIndex *idx = gc->cch_indices [i] ;
+		if (CCHIndex_CoversRelation (idx, r)) {
+			CCHIndex_MarkEdgeAdded (idx, u, v) ;
+		}
+	}
+}
+
+void GraphContext_CCHMarkRelEdgeDeleted
+(
+	GraphContext *gc,  // graph context
+	RelationID r,      // relationship type of the deleted edge
+	NodeID u,          // deleted edge source node id
+	NodeID v           // deleted edge destination node id
+) {
+	ASSERT (gc != NULL) ;
+
+	uint n = arr_len (gc->cch_indices) ;
+	for (uint i = 0 ; i < n ; i++) {
+		CCHIndex *idx = gc->cch_indices [i] ;
+		if (CCHIndex_CoversRelation (idx, r)) {
+			CCHIndex_MarkEdgeDeleted (idx, u, v) ;
+		}
+	}
+}
+
+void GraphContext_CCHMarkAllRebuild
+(
+	GraphContext *gc  // graph context
+) {
+	ASSERT (gc != NULL) ;
+
+	uint n = arr_len (gc->cch_indices) ;
+	for (uint i = 0 ; i < n ; i++) {
+		CCHIndex_MarkDirty (gc->cch_indices [i], CCH_DIRTY_REBUILD) ;
+	}
+}
+
+void GraphContext_CCHFlushDirty
+(
+	GraphContext *gc  // graph context
+) {
+	ASSERT (gc != NULL) ;
+
+	uint n = arr_len (gc->cch_indices) ;
+	if (n == 0) {
+		return ;
+	}
+
+	Graph *g = GraphContext_GetGraph (gc) ;
+	for (uint i = 0 ; i < n ; i++) {
+		CCHIndex *idx = gc->cch_indices [i] ;
+		switch (idx->dirty) {
+			case CCH_DIRTY_REBUILD:
+				CCHIndex_Build (idx, g) ;
+				break ;
+			case CCH_DIRTY_RECUSTOMIZE:
+				// an unbuilt index can't be re-customized -- fall back to build
+				if (CCHIndex_Built (idx)) CCHIndex_Recustomize (idx, g) ;
+				else                      CCHIndex_Build (idx, g) ;
+				break ;
+			case CCH_DIRTY_CLEAN:
+			default:
+				break ;
+		}
+	}
+}
+
+void GraphContext_CCHClearDirty
+(
+	GraphContext *gc  // graph context
+) {
+	ASSERT (gc != NULL) ;
+
+	uint n = arr_len (gc->cch_indices) ;
+	for (uint i = 0 ; i < n ; i++) {
+		CCHIndex_MarkClean (gc->cch_indices [i]) ;
+	}
+}
+
+// remove and free the CCH index defined over 'rel_types' and 'weight_attr'
+// returns true if a matching index was removed
+bool GraphContext_RemoveCCHIndex
+(
+	GraphContext *gc,             // graph context
+	const RelationID *rel_types,  // relationship types the index spans
+	uint n,                       // number of relationship types
+	AttributeID weight_attr       // edge weight attribute
+) {
+	ASSERT (gc != NULL) ;
+
+	uint count = arr_len (gc->cch_indices) ;
+	for (uint i = 0 ; i < count ; i++) {
+		CCHIndex *idx = gc->cch_indices [i] ;
+		if (CCHIndex_Matches (idx, rel_types, n, weight_attr)) {
+			CCHIndex_Free (idx) ;
+			// order is irrelevant, swap the tail into the freed slot
+			arr_del_fast (gc->cch_indices, i) ;
+			return true ;
+		}
+	}
+
+	return false ;
 }
 
 //------------------------------------------------------------------------------
@@ -1546,6 +1933,37 @@ static void _DeleteTelemetryStream
 	RedisModule_CloseKey(key);
 }
 
+// delete the graph's telemetry stream key and free its name, idempotently
+// called synchronously when the graph is removed from the keyspace, before the
+// (possibly asynchronous, ASYNC_DELETE) GraphContext_Free: otherwise the graph
+// leaves the global registry while its telemetry stream lingers, and a save in
+// that window would persist an orphaned stream the persistence strip no longer
+// sees (it iterates the registry)
+void GraphContext_DeleteTelemetryStream
+(
+	GraphContext *gc  // graph context
+) {
+	ASSERT(gc != NULL);
+
+	if(gc->telemetry_stream == NULL) {
+		return;  // already deleted
+	}
+
+	// RedisModule_DeleteKey mutates the keyspace, so the GIL must be held;
+	// GIL_Lock takes it only when this thread doesn't already hold it. a
+	// telemetry stream only exists on a live graph, so the module API is
+	// resolved here
+	RedisModuleCtx *ctx = RedisModule_GetThreadSafeContext(NULL);
+
+	GIL_Lock(ctx);
+	_DeleteTelemetryStream(ctx, gc);
+	RedisModule_FreeString(ctx, gc->telemetry_stream);
+	gc->telemetry_stream = NULL;
+	GIL_Unlock(ctx);
+
+	RedisModule_FreeThreadSafeContext(ctx);
+}
+
 // free all data associated with graph
 void GraphContext_Free
 (
@@ -1562,34 +1980,23 @@ void GraphContext_Free
 		Graph_PartialFree (gc->g) ;
 	}
 
-	// Redis main thread is 0
-	RedisModuleCtx *ctx = NULL;
-	extern pthread_t MAIN_THREAD_ID;  // redis main thread ID
-	bool main_thread = (pthread_equal(pthread_self(), MAIN_THREAD_ID) != 0);
-	bool should_lock = !main_thread && RedisModule_GetThreadSafeContext != NULL;
-
-	if(should_lock) {
-		ctx = RedisModule_GetThreadSafeContext(NULL);
-		// GIL need to be acquire because RediSearch change Redis data structure
-		RedisModule_ThreadSafeContextLock(ctx);
-	}
+	// the GIL must be held while freeing schemas/indexes (RediSearch mutates
+	// Redis data structures) and while deleting the telemetry stream; GIL_Lock
+	// takes it only when this thread doesn't already hold it. standalone unit
+	// tests free fake graphs with the module API unresolved and no keyspace -
+	// skip the context there
+	RedisModuleCtx *ctx = (RedisModule_GetThreadSafeContext != NULL)
+		? RedisModule_GetThreadSafeContext(NULL) : NULL;
+	GIL_Lock(ctx);
 
 	//--------------------------------------------------------------------------
 	// delete graph telemetry stream
 	//--------------------------------------------------------------------------
 
-	if(gc->telemetry_stream != NULL) {
-		bool should_create = (ctx == NULL);
-		if(should_create) {
-			ctx = RedisModule_GetThreadSafeContext(NULL);
-		}
-		_DeleteTelemetryStream(ctx, gc);
-		RedisModule_FreeString(ctx, gc->telemetry_stream);
-		if (should_create) {
-			RedisModule_FreeThreadSafeContext(ctx);
-			ctx = NULL;
-		}
-	}
+	// idempotent: a no-op when already deleted (e.g. synchronously by
+	// _GraphContextType_Free). manages the GIL itself and sees this thread
+	// already holds it here, so it won't re-lock
+	GraphContext_DeleteTelemetryStream(gc);
 
 	//--------------------------------------------------------------------------
 	// free node schemas
@@ -1618,13 +2025,22 @@ void GraphContext_Free
 	arr_free_cb (gc->relation_schemas, Schema_Free) ;
 	gc->relation_schemas = NULL ;
 
-	if (should_lock) {
-		RedisModule_ThreadSafeContextUnlock (ctx) ;
+	GIL_Unlock (ctx) ;
+	if(ctx != NULL) {
 		RedisModule_FreeThreadSafeContext (ctx) ;
 	}
 
 	arr_free_cb (gc->attributes, rm_free) ;
 	gc->attributes = NULL ;
+
+	//--------------------------------------------------------------------------
+	// free CCH path indices
+	//--------------------------------------------------------------------------
+
+	// CCHIndex_Free only releases CPU-side memory (the resident CCH + arrays),
+	// so unlike the RediSearch-backed indices it needs no GIL
+	arr_free_cb (gc->cch_indices, CCHIndex_Free) ;
+	gc->cch_indices = NULL ;
 
 	//--------------------------------------------------------------------------
 	// free queries log
@@ -1662,6 +2078,9 @@ void GraphContext_Free
 
 	int res = pthread_rwlock_destroy (&gc->rwlock) ;
 	ASSERT (res == 0) ;
+
+	pthread_mutex_destroy (&gc->writer_gate_mutex) ;
+	pthread_cond_destroy  (&gc->writer_gate_cond) ;
 
 	rm_free (gc->graph_name) ;
 	rm_free (gc) ;

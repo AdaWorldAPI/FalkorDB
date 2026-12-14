@@ -10,28 +10,59 @@
 #include "../index/index_field.h"
 #include "../constraint/constraint.h"
 
-#define EFFECTS_VERSION 2  // current effects encoding/decoding version
+// the highest payload version this build can READ
+//
+// a reader accepts any version <= this and dispatches per version, so raising
+// it is how C learns to read a new format - and it moves only in the same
+// change that adds the matching arm to Effects_Apply. On its own it would
+// admit the new payload to the old parser, which reads its records as v2
+//
+// 3 as of the v3 decoder: C reads records 1-10. Records 11-14 (index and
+// constraint DDL) are refused with EFFECTS_V3_UNIMPLEMENTED until their PR
+// lands, so a v3 payload carrying DDL still breaks a replica. That is why
+// EFFECTS_VERSION_EMIT below must NOT move to 3 yet - teach every reader
+// first, and only flip writers once there is nothing left to refuse.
+#define EFFECTS_VERSION 3
+
+// the version a newly created buffer STAMPS
+//
+// deliberately separate from EFFECTS_VERSION: the two numbers answer different
+// questions, and conflating them means raising the read ceiling silently
+// changes what goes on the wire - a peer would read the new version byte and
+// parse the old records under it, which the rollout rule calls silent data loss
+// rather than a degraded mode
+//
+// the ordering constraint is always: teach every reader first, then flip
+// writers. So this trails EFFECTS_VERSION and is moved by the version-switch
+// change (GRAPH.CONFIG SET EFFECTS_VERSION), never by teaching C to read
+#define EFFECTS_VERSION_EMIT 2
 
 // EffectsBuffer is an opaque data structure
 typedef struct _EffectsBuffer EffectsBuffer;
 
 // types of effects
+//
+// THE VALUES ARE THE WIRE OPCODES. Both encoders put this enum's value on the
+// wire, so an enumerator inserted rather than appended changes what every
+// opcode after it means in payloads that already exist. Pinned for that reason
 typedef enum {
-	EFFECT_UNKNOWN = 0,    // unknown effect
-	EFFECT_UPDATE_NODE,    // node update
-	EFFECT_UPDATE_EDGE,    // edge update
-	EFFECT_CREATE_NODE,    // node creation
-	EFFECT_CREATE_EDGE,    // edge creation
-	EFFECT_DELETE_NODE,    // node deletion
-	EFFECT_DELETE_EDGE,    // edge deletion
-	EFFECT_SET_LABELS,     // set labels
-	EFFECT_REMOVE_LABELS,  // remove labels
-	EFFECT_ADD_SCHEMA,         // schema addition
-	EFFECT_ADD_ATTRIBUTE,      // add attribute
-	EFFECT_CREATE_INDEX,       // index field creation
-	EFFECT_DROP_INDEX,         // index field deletion
-	EFFECT_CREATE_CONSTRAINT,  // constraint creation
-	EFFECT_DROP_CONSTRAINT,    // constraint deletion
+	EFFECT_UNKNOWN           = 0,   // unknown effect
+	EFFECT_UPDATE_NODE       = 1,   // node update
+	EFFECT_UPDATE_EDGE       = 2,   // edge update
+	EFFECT_CREATE_NODE       = 3,   // node creation
+	EFFECT_CREATE_EDGE       = 4,   // edge creation
+	EFFECT_DELETE_NODE       = 5,   // node deletion
+	EFFECT_DELETE_EDGE       = 6,   // edge deletion
+	EFFECT_SET_LABELS        = 7,   // set labels
+	EFFECT_REMOVE_LABELS     = 8,   // remove labels
+	EFFECT_ADD_SCHEMA        = 9,   // schema addition
+	EFFECT_ADD_ATTRIBUTE     = 10,  // add attribute
+	EFFECT_CREATE_INDEX      = 11,  // index field creation
+	EFFECT_DROP_INDEX        = 12,  // index field deletion
+	EFFECT_CREATE_CONSTRAINT = 13,  // constraint creation
+	EFFECT_DROP_CONSTRAINT   = 14,  // constraint deletion
+	EFFECT_CREATE_CCH        = 15,  // CCH path-index creation
+	EFFECT_DROP_CCH          = 16,  // CCH path-index deletion
 } EffectType;
 
 //------------------------------------------------------------------------------
@@ -49,7 +80,7 @@ bool Effects_Apply
 	size_t l                   // size of buffer
 );
 
-// create a new effects-buffer
+// create a new effects-buffer, emitting the configured payload version
 EffectsBuffer *EffectsBuffer_New(void);
 
 // reset effects-buffer
@@ -174,7 +205,8 @@ void EffectsBuffer_AddCreateIndexEffect
 	AttributeID attr_id,   // attribute id
 	const char *attr,      // attribute name
 	IndexFieldType t,      // index field type (range/fulltext/vector)
-	SIValue options        // index options
+	SIValue options,       // index options - THE V2 WIRE, byte-frozen
+	SIValue stated         // the subset the statement named - v3 only
 );
 
 // add an index field deletion effect to buffer
@@ -189,12 +221,40 @@ void EffectsBuffer_AddDropIndexEffect
 	IndexFieldType t       // index field type (range/fulltext/vector)
 );
 
+// add a CCH path-index creation effect to buffer. the index is definition-only
+// on the wire ({relationship types, weight attribute}); each receiver rebuilds
+// its own hierarchy on apply. relationship types and the weight attribute are
+// carried as id+name pairs, cross-checked at the receiving end.
+void EffectsBuffer_AddCreateCCHEffect
+(
+	EffectsBuffer    *buff,        // effect buffer
+	const RelationID *rel_ids,     // relationship-type ids the index spans
+	const char      **rel_names,   // relationship-type names (parallel to rel_ids)
+	uint              rel_count,   // number of relationship types
+	AttributeID       weight_attr, // weight attribute id
+	const char       *weight_name  // weight attribute name
+);
+
+// add a CCH path-index deletion effect to buffer (same identity encoding as the
+// creation effect)
+void EffectsBuffer_AddDropCCHEffect
+(
+	EffectsBuffer    *buff,        // effect buffer
+	const RelationID *rel_ids,     // relationship-type ids the index spans
+	const char      **rel_names,   // relationship-type names (parallel to rel_ids)
+	uint              rel_count,   // number of relationship types
+	AttributeID       weight_attr, // weight attribute id
+	const char       *weight_name  // weight attribute name
+);
+
 // add a constraint creation effect to buffer
 void EffectsBuffer_AddCreateConstraintEffect
 (
 	EffectsBuffer *buff,          // effect buffer
 	ConstraintType ct,            // constraint type (unique/mandatory)
 	GraphEntityType et,           // entity type (node/edge)
+	uint32_t status,              // ConstraintStatus - v3 only; v2 has no field
+	                              // for it and ignores this
 	int label_id,                 // label/relationship-type id
 	const char *label,            // label/relationship-type name
 	const AttributeID *attr_ids,  // constrained attribute ids

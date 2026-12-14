@@ -76,6 +76,7 @@ typedef struct {
 	double durations[3];   // stage durations
 	bool parameterized;    // uses parameters
 	bool utilized_cache;   // utilized cache
+	bool log;              // log the query to telemetry once it finishes
 } QueryStats;
 
 typedef struct QueryCtx {
@@ -148,6 +149,14 @@ void QueryCtx_SetUtilizedCache
 void QueryCtx_SetGlobalExecutionCtx
 (
 	CommandCtx *cmd_ctx
+);
+
+// sets the Redis context of a command that doesn't go through
+// QueryCtx_SetGlobalExecutionCtx (e.g. GRAPH.CONSTRAINT), so it can take the
+// graph's write lock with QueryCtx_AcquireWriteLock / QueryCtx_ReleaseLock
+void QueryCtx_SetRedisCtx
+(
+	RedisModuleCtx *redis_ctx  // the command's Redis context
 );
 
 // set the provided AST for access through the QueryCtx
@@ -226,6 +235,11 @@ void QueryCtx_PrintQuery(void);
 
 // acquire graph's read lock
 void QueryCtx_AcquireReadLock (void) ;
+
+// acquire graph's read lock for a reader query, waiting out any pending writer
+// (the writer gate) with the total wait bounded by timeout_ms (<= 0 blocks)
+// returns true if acquired, false if the timeout elapsed first
+bool QueryCtx_TimeAcquireReadLock (int64_t timeout_ms) ;
 
 // acquire graph's write lock
 bool QueryCtx_AcquireWriteLock (void) ;

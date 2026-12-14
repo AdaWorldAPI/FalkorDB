@@ -19,6 +19,10 @@
 
 typedef struct GraphContext GraphContext;
 
+// forward declaration -- full definition in index/cch_index.h, kept out of this
+// widely-included header so GraphBLAS isn't pulled in everywhere
+typedef struct _CCHIndex CCHIndex;
+
 //------------------------------------------------------------------------------
 // GraphContext API
 //------------------------------------------------------------------------------
@@ -90,6 +94,18 @@ GraphRetrieveStatus GraphContext_Retrieve
 	GraphContext     **gc               // out: graph context on success
 ) ;
 
+// Like GraphContext_Retrieve, but doesn't update the graph key's LRU/LFU
+// for commands that inspect a graph without using it
+GraphRetrieveStatus GraphContext_RetrieveNoTouch
+(
+	RedisModuleCtx    *ctx,             // Redis module context
+	RedisModuleString *graphID,         // key identifying the graph
+	bool               readOnly,        // if true, opens the key in read mode
+	bool               shouldCreate,    // create new graph if the key is absent
+	bool               load_from_disk,  // load graph from disk if offloaded
+	GraphContext     **gc               // out: graph context on success
+) ;
+
 //------------------------------------------------------------------------------
 // Synchronization functions
 //------------------------------------------------------------------------------
@@ -119,7 +135,7 @@ void GraphContext_AcquireWriteLock
 int GraphContext_TimeAcquireWriteLock
 (
 	GraphContext *gc,  // graph to lock
-	int timeout_ms     // maximum time in milliseconds to wait for the lock:
+	int64_t timeout_ms // maximum time in milliseconds to wait for the lock:
                        // - timeout_ms < 0 : block until the lock is acquired
                        // - timeout_ms = 0 : non-blocking attempt (try-lock)
                        // - timeout_ms > 0 : wait up to timeout_ms milliseconds
@@ -141,6 +157,35 @@ void GraphContext_ReleaseLock
 bool GraphContext_IsWriteLocked
 (
 	const GraphContext *gc
+) ;
+
+//------------------------------------------------------------------------------
+// writer gate
+//------------------------------------------------------------------------------
+
+// mark that a writer has begun waiting for this graph's write lock; new
+// reader-queries park at the gate until GraphContext_WriterGateLeave
+void GraphContext_WriterGateEnter
+(
+	GraphContext *gc
+) ;
+
+// mark that the writer finished acquiring the write lock (or gave up) and wake
+// every reader parked at the gate
+void GraphContext_WriterGateLeave
+(
+	GraphContext *gc
+) ;
+
+// acquire the graph READ lock for a reader query: wait out any writer on this
+// graph that is acquiring the write lock (the writer gate), then take the read
+// lock, both bounded by a single deadline so the total wait never exceeds
+// timeout_ms (<= 0 waits indefinitely / blocking)
+// returns 0 on success, ETIMEDOUT if the deadline elapsed, or another errno
+int GraphContext_TimeAcquireReadLock
+(
+	GraphContext *gc,   // graph to lock
+	int64_t timeout_ms  // max total time to wait, <= 0 to block
 ) ;
 
 // mark graph key as "dirty" for Redis to pick up on
@@ -214,6 +259,15 @@ void GraphContext_FreeTelemetryStreamName
 (
 	GraphContext *gc,
 	RedisModuleCtx *ctx
+) ;
+
+// delete the graph's telemetry stream key and free its name, idempotently
+// call synchronously when removing the graph from the keyspace, before the
+// (possibly asynchronous) GraphContext_Free, so a save can't persist an
+// orphaned telemetry stream
+void GraphContext_DeleteTelemetryStream
+(
+	GraphContext *gc
 ) ;
 
 // rename a graph context
@@ -490,6 +544,117 @@ void GraphContext_RegisterWithModule
 GraphContext *GraphContext_UnsafeGetGraphContext
 (
 	const char *graph_name  // graph name
+);
+
+//------------------------------------------------------------------------------
+// CCH Index API
+//------------------------------------------------------------------------------
+
+// add a CCH path index to the graph context
+// the graph context takes ownership of 'idx'
+void GraphContext_AddCCHIndex
+(
+	GraphContext *gc,  // graph context
+	CCHIndex *idx      // CCH index to add
+);
+
+// retrieve the CCH index defined over exactly 'rel_types' and 'weight_attr'
+// returns NULL if no such index exists
+CCHIndex *GraphContext_GetCCHIndex
+(
+	const GraphContext *gc,       // graph context
+	const RelationID *rel_types,  // relationship types the index spans
+	uint n,                       // number of relationship types
+	AttributeID weight_attr       // edge weight attribute
+);
+
+// returns the number of CCH path indices on the graph context
+uint GraphContext_CCHIndexCount
+(
+	const GraphContext *gc  // graph context
+);
+
+// returns the i-th CCH path index in insertion order, or NULL if 'i' is out of
+// range. position is not significant -- this pairs with GraphContext_CCHIndexCount
+// only to iterate every index; identity lookup is GraphContext_GetCCHIndex
+CCHIndex *GraphContext_GetCCHIndexAt
+(
+	const GraphContext *gc,  // graph context
+	uint i                   // index position
+);
+
+//------------------------------------------------------------------------------
+// CCH index maintenance (coalesced; applied at query commit)
+//------------------------------------------------------------------------------
+
+// flag every CCH index spanning relationship type 'r' for a full rebuild
+// (topology change: edge add/delete)
+void GraphContext_CCHMarkRelRebuild
+(
+	GraphContext *gc,  // graph context
+	RelationID r       // relationship type mutated
+);
+
+// flag every CCH index spanning relationship type 'r' for re-customization
+// (metric change: an edge weight property update), recording the changed edge's
+// endpoints 'u'->'v' as the scope for an incremental re-customization
+void GraphContext_CCHMarkRelRecustomize
+(
+	GraphContext *gc,  // graph context
+	RelationID r,      // relationship type mutated
+	NodeID u,          // changed edge source node id
+	NodeID v           // changed edge destination node id
+);
+
+// an edge of type 'r' was added: incrementally re-customize CCH indices spanning
+// 'r' when its chordal arc already exists, else flag them for a full rebuild
+void GraphContext_CCHMarkRelEdgeAdded
+(
+	GraphContext *gc,  // graph context
+	RelationID r,      // relationship type of the added edge
+	NodeID u,          // added edge source node id
+	NodeID v           // added edge destination node id
+);
+
+// an edge of type 'r' was deleted: re-customize CCH indices spanning 'r' (the
+// chordal arc is kept + re-seeded) and count it toward the staleness valve
+void GraphContext_CCHMarkRelEdgeDeleted
+(
+	GraphContext *gc,  // graph context
+	RelationID r,      // relationship type of the deleted edge
+	NodeID u,          // deleted edge source node id
+	NodeID v           // deleted edge destination node id
+);
+
+// flag every CCH index for a full rebuild (a change to the whole node-id space:
+// node add/delete)
+void GraphContext_CCHMarkAllRebuild
+(
+	GraphContext *gc  // graph context
+);
+
+// apply pending maintenance to every dirty CCH index, then clear it. call once,
+// under the write lock, on the success path of a write query
+void GraphContext_CCHFlushDirty
+(
+	GraphContext *gc  // graph context
+);
+
+// discard pending CCH maintenance without applying it. call on the rollback path
+// of a write query -- the mutations were undone, so the indices are unchanged
+void GraphContext_CCHClearDirty
+(
+	GraphContext *gc  // graph context
+);
+
+// remove and free the CCH index defined over 'rel_types' and 'weight_attr'
+// returns true if a matching index was removed
+bool GraphContext_RemoveCCHIndex
+(
+	GraphContext *gc,             // graph context
+	const RelationID *rel_types,  // relationship types the index spans
+	uint n,                       // number of relationship types
+	AttributeID weight_attr       // edge weight attribute
 );
 
 //------------------------------------------------------------------------------

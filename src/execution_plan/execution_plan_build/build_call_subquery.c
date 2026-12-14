@@ -7,7 +7,9 @@
 #include "../../ast/ast.h"
 #include "../../util/arr.h"
 #include "../../query_ctx.h"
+#include "../../errors/errors.h"
 #include "../ops/op_eager.h"
+#include "../ops/op_join.h"
 #include "../ops/op_apply.h"
 #include "../ops/op_argument.h"
 #include "../ops/op_empty_row.h"
@@ -185,6 +187,17 @@ void buildCallSubqueryPlan
 	// restore original AST
 	QueryCtx_SetAST (orig_ast) ;
 
+	// building the embedded plan raised an error (e.g. an invalid expression
+	// inside the subquery), leaving no usable embedded plan
+	// bail before dereferencing it; the outer builder stops and the
+	// partially-built plan is discarded by the caller
+	if (embedded_plan == NULL || ErrorCtx_EncounteredError ()) {
+		if (embedded_plan != NULL) {
+			ExecutionPlan_Free (embedded_plan) ;
+		}
+		return ;
+	}
+
 	// characterize whether the sub-query performs modifications or not
 	// if it is the call sub-query becomes eager, consuming all possible records
 	// before running
@@ -205,6 +218,12 @@ void buildCallSubqueryPlan
 		ASSERT (OpBase_Type (results_op) == OPType_RESULTS) ;
 		ExecutionPlan_RemoveOp (embedded_plan, embedded_plan->root) ;
 		OpBase_Free (results_op) ;
+
+		// an embedded UNION must not remap the outer result-set columns
+		OpBase *join_op = _get_join (embedded_plan->root) ;
+		if (join_op != NULL) {
+			JoinSetUpdateColumnMap (join_op, false) ;
+		}
 
 		// bind the returning ops to the outer plan
 		free_embedded_plan = _bind_returning_ops_to_plan (embedded_plan, plan) ;

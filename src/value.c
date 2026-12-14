@@ -7,6 +7,7 @@
 #include "RG.h"
 #include "value.h"
 #include "util/rmalloc.h"
+#include "util/wire_string.h"
 #include "graph/entities/node.h"
 #include "graph/entities/edge.h"
 #include "datatypes/datatypes.h"
@@ -985,6 +986,53 @@ XXH64_hash_t SIEdge_HashCode
 	return hashCode;
 }
 
+bool SIValue_Equal_NaN
+(
+	const SIValue a,
+	const SIValue b
+) {
+	SIType ta = SI_TYPE(a);
+	SIType tb = SI_TYPE(b);
+
+	if(ta == T_ARRAY && tb == T_ARRAY) {
+		uint32_t n = SIArray_Length(a);
+		if(n != SIArray_Length(b)) return false;
+		for(uint32_t i = 0; i < n; i++) {
+			if(!SIValue_Equal_NaN(SIArray_Get(a, i), SIArray_Get(b, i))) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	if(ta == T_POINT && tb == T_POINT) {
+		float a_lat = Point_lat(a), b_lat = Point_lat(b);
+		float a_lon = Point_lon(a), b_lon = Point_lon(b);
+		return (a_lat == b_lat || (isnan(a_lat) && isnan(b_lat))) &&
+			   (a_lon == b_lon || (isnan(a_lon) && isnan(b_lon)));
+	}
+
+	if(ta == T_VECTOR_F32 && tb == T_VECTOR_F32) {
+		uint32_t dim = SIVector_Dim(a);
+		if(dim != SIVector_Dim(b)) return false;
+		const float *ea = (const float*)SIVector_Elements(a);
+		const float *eb = (const float*)SIVector_Elements(b);
+		for(uint32_t i = 0; i < dim; i++) {
+			if(ea[i] != eb[i] && !(isnan(ea[i]) && isnan(eb[i]))) return false;
+		}
+		return true;
+	}
+
+	// numerics, including int vs double
+	if((ta & SI_NUMERIC) && (tb & SI_NUMERIC)) {
+		double da = SI_GET_NUMERIC(a);
+		double db = SI_GET_NUMERIC(b);
+		if(isnan(da) || isnan(db)) return isnan(da) && isnan(db);
+	}
+
+	return SIValue_Compare(a, b, NULL) == 0;
+}
+
 void SIValue_HashUpdate
 (
 	SIValue v,
@@ -1102,16 +1150,16 @@ XXH64_hash_t SIValue_HashCode
 }
 
 // reads SIValue off of binary stream
-SIValue SIValue_FromBinary
+bool SIValue_FromBinary
 (
-    FILE *stream  // stream to read value from
+	FILE *stream,  // stream to read value from
+	SIValue *out   // [output] value read
 ) {
-	ASSERT(stream != NULL);
+	ASSERT (stream != NULL);
+	ASSERT (out    != NULL);
 
 	// read value type
 	SIType t;
-	SIValue v;
-	size_t len;  // string length
 
 	bool     b;
 	int64_t  i;
@@ -1119,95 +1167,115 @@ SIValue SIValue_FromBinary
 	Point    p;
 	char    *s;
 	time_t  ts;
-	struct SIValue *array;
 
-	fread_assert(&t, sizeof(SIType), stream);
+	// leave the caller with a value that is always safe to free, whatever
+	// happens below
+	*out = SI_NullVal();
+
+	if (!fread_checked (&t, sizeof (SIType), stream)) {
+		return false;
+	}
+
 	switch(t) {
 		case T_POINT:
 			// read point from stream
-			fread_assert(&p, sizeof(v.point), stream);
-			v = SI_Point(p.latitude, p.longitude);
+			if (!fread_checked (&p, sizeof (p), stream)) {
+				return false;
+			}
+			*out = SI_Point(p.latitude, p.longitude);
 			break;
 
 		case T_ARRAY:
 			// read array from stream
-			v = SIArray_FromBinary(stream);
-			break;
+			return SIArray_FromBinary (stream, out);
 
 		case T_STRING:
-			// read string length from stream
-			fread_assert(&len, sizeof(len), stream);
-			s = rm_malloc(sizeof(char) * len);
-			// read string from stream
-			fread_assert(s, sizeof(char) * len, stream);
-			v = SI_TransferStringVal(s);
+			s = ReadWireString (stream);
+			if (s == NULL) {
+				return false;
+			}
+			*out = SI_TransferStringVal(s);
 			break;
 
 		case T_INTERN_STRING:
-			// read string length from stream
-			fread_assert(&len, sizeof(len), stream);
-			s = rm_malloc(sizeof(char) * len);
-			// read string from stream
-			fread_assert(s, sizeof(char) * len, stream);
-			v = SI_InternStringVal(s);
+			s = ReadWireString (stream);
+			if (s == NULL) {
+				return false;
+			}
+			*out = SI_InternStringVal(s);
 			rm_free(s);
 			break;
 
 		case T_BOOL:
 			// read bool from stream
-			fread_assert(&b, sizeof(b), stream);
-			v = SI_BoolVal(b);
+			if (!fread_checked (&b, sizeof (b), stream)) {
+				return false;
+			}
+			*out = SI_BoolVal(b);
 			break;
 
 		case T_INT64:
 			// read int from stream
-			fread_assert(&i, sizeof(i), stream);
-			v = SI_LongVal(i);
+			if (!fread_checked (&i, sizeof (i), stream)) {
+				return false;
+			}
+			*out = SI_LongVal(i);
 			break;
 
 		case T_DOUBLE:
 			// read double from stream
-			fread_assert(&d, sizeof(d), stream);
-			v = SI_DoubleVal(d);
+			if (!fread_checked (&d, sizeof (d), stream)) {
+				return false;
+			}
+			*out = SI_DoubleVal(d);
 			break;
 
 		case T_VECTOR_F32:
-			v = SIVector_FromBinary(stream, t);
-			break;
+			return SIVector_FromBinary (stream, t, out);
 
 		case T_MAP:
-			v = Map_FromBinary (stream) ;
-			break;
+			return Map_FromBinary (stream, out);
 
 		case T_NULL:
-			v = SI_NullVal();
+			*out = SI_NullVal();
 			break;
 
 		case T_TIME:
-			fread_assert(&ts, sizeof(ts), stream);
-			v = SI_Time(ts);
+			if (!fread_checked (&ts, sizeof (ts), stream)) {
+				return false;
+			}
+			*out = SI_Time(ts);
 			break;
 
 		case T_DATE:
-			fread_assert(&ts, sizeof(ts), stream);
-			v = SI_Date(ts);
+			if (!fread_checked (&ts, sizeof (ts), stream)) {
+				return false;
+			}
+			*out = SI_Date(ts);
 			break;
 
 		case T_DATETIME:
-			fread_assert(&ts, sizeof(ts), stream);
-			v = SI_DateTime(ts);
+			if (!fread_checked (&ts, sizeof (ts), stream)) {
+				return false;
+			}
+			*out = SI_DateTime(ts);
 			break;
 
 		case T_DURATION:
-			fread_assert(&ts, sizeof(ts), stream);
-			v = SI_Duration(ts);
+			if (!fread_checked (&ts, sizeof (ts), stream)) {
+				return false;
+			}
+			*out = SI_Duration(ts);
 			break;
 
 		default:
-			assert(false && "unknown SIValue type");
+			// an unknown tag is a malformed payload, not an invariant
+			// violation - the old assert() compiled out under NDEBUG and
+			// returned an uninitialized SIValue
+			return false;
 	}
 
-	return v;
+	return true;
 }
 
 // compute SIValue memory usage

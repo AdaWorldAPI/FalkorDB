@@ -6,6 +6,8 @@
 #include "RG.h"
 #include "effects.h"
 #include "effects_internal.h"
+#include "writers/effects_writer.h"
+#include "../util/wire_string.h"
 #include "../util/arr.h"
 #include "../graph/graph_hub.h"
 #include "../index/indexer.h"
@@ -14,6 +16,8 @@
 #include <stdio.h>
 
 // add an index field creation effect to buffer
+//
+// forwards to the version's writer; see writers/effects_writer.h
 void EffectsBuffer_AddCreateIndexEffect
 (
 	EffectsBuffer *buff,   // effect buffer
@@ -23,32 +27,11 @@ void EffectsBuffer_AddCreateIndexEffect
 	AttributeID attr_id,   // attribute id
 	const char *attr,      // attribute name
 	IndexFieldType t,      // index field type (range/fulltext/vector)
-	SIValue options        // index options
+	SIValue options,       // index options - THE V2 WIRE, byte-frozen
+	SIValue stated         // the subset the statement named - v3 only
 ) {
-	//--------------------------------------------------------------------------
-	// effect format:
-	// effect type
-	// schema type
-	// label id
-	// label name
-	// attribute id
-	// attribute name
-	// index field type
-	// options (map)
-	//--------------------------------------------------------------------------
-
-	EffectType eff_t = EFFECT_CREATE_INDEX ;
-	EffectsBuffer_WriteBytes (&eff_t, sizeof (eff_t), buff) ;
-
-	EffectsBuffer_WriteBytes (&st, sizeof (st), buff) ;
-	EffectsBuffer_WriteBytes (&label_id, sizeof (label_id), buff) ;
-	EffectsBuffer_WriteString (label, buff) ;
-	EffectsBuffer_WriteBytes (&attr_id, sizeof (attr_id), buff) ;
-	EffectsBuffer_WriteString (attr, buff) ;
-	EffectsBuffer_WriteBytes (&t, sizeof (t), buff) ;
-	EffectsBuffer_WriteSIValue (&options, buff) ;
-
-	EffectsBuffer_IncEffectCount (buff) ;
+	EffectsBuffer_Writer (buff)->CreateIndex (buff, st, label_id, label,
+			attr_id, attr, t, options, stated) ;
 }
 
 // process CreateIndex effect
@@ -89,22 +72,35 @@ bool ApplyCreateIndex
 	int label_id ;
 	fread_assert (&label_id, sizeof (label_id), stream) ;
 
-	size_t l ;
-	fread_assert (&l, sizeof (l), stream) ;
-	char label [l] ;
-	fread_assert (label, l, stream) ;
+	// BOUNDED - see ReadWireString. These were stack arrays sized by a length
+	// off the wire, read with a macro whose ASSERT compiles out in release.
+	char *label = ReadWireString (stream) ;
+	if (label == NULL) {
+		return false ;
+	}
 
 	AttributeID attr_id ;
 	fread_assert (&attr_id, sizeof (attr_id), stream) ;
 
-	fread_assert (&l, sizeof (l), stream) ;
-	char attr [l] ;
-	fread_assert (attr, l, stream) ;
+	char *attr = ReadWireString (stream) ;
+	if (attr == NULL) {
+		rm_free (label) ;
+		return false ;
+	}
 
 	IndexFieldType t ;
 	fread_assert (&t, sizeof (t), stream) ;
 
-	SIValue options = SIValue_FromBinary (stream) ;
+	SIValue options = SI_NullVal () ;
+	if (!SIValue_FromBinary (stream, &options)) {
+		rm_free (label) ;
+		rm_free (attr) ;
+		return false ;
+	}
+
+	// single exit from here: 'options', 'label' and 'attr' are all owned by
+	// this frame and are released on every path below
+	bool res = false ;
 
 	//--------------------------------------------------------------------------
 	// verify label & attribute against local state
@@ -112,13 +108,11 @@ bool ApplyCreateIndex
 
 	Schema *s = VerifySchema (gc, st, label_id, label) ;
 	if (s == NULL) {
-		SIValue_Free (options) ;
-		return false ;
+		goto cleanup ;
 	}
 
 	if (!VerifyAttribute (gc, attr_id, attr)) {
-		SIValue_Free (options) ;
-		return false ;
+		goto cleanup ;
 	}
 
 	GraphEntityType et = (st == SCHEMA_NODE) ? GETYPE_NODE : GETYPE_EDGE ;
@@ -127,14 +121,16 @@ bool ApplyCreateIndex
 	// create index field
 	//--------------------------------------------------------------------------
 
-	Index idx = GraphHub_AddIndex (gc, label, attr, et, t, options, false) ;
+	// log=false, so no effect is emitted and 'stated' is never read; the
+	// decoded map is passed for both rather than inventing a second one
+	Index idx = GraphHub_AddIndex (gc, label, attr, et, t, options, options,
+			false) ;
 
 	if (idx == NULL) {
 		RedisModule_Log (NULL, "warning",
 				"GRAPH.EFFECT CREATE_INDEX failed to create index field "
 				"'%s' on '%s'", attr, label) ;
-		SIValue_Free (options) ;
-		return false ;
+		goto cleanup ;
 	}
 
 	//--------------------------------------------------------------------------
@@ -165,8 +161,12 @@ bool ApplyCreateIndex
 	Index_Disable (idx) ;
 	Indexer_PopulateIndex (gc, s, idx) ;
 
-	SIValue_Free (options) ;
+	res = true ;
 
-	return true ;
+cleanup:
+	SIValue_Free (options) ;
+	rm_free (label) ;
+	rm_free (attr) ;
+	return res ;
 }
 

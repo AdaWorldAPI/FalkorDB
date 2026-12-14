@@ -36,9 +36,6 @@ void Globals_Set_ProcessIsChild
 	bool process_is_child
 );
 
-// get process main thread id
-pthread_t Globals_Get_MainThreadId(void);
-
 // collect graphs
 // caller is responsible for:
 // 1. decreasing ref count for each GraphContext
@@ -92,7 +89,7 @@ void Globals_TrackCommandCtx
 // untrack CommandCtx
 void Globals_UntrackCommandCtx
 (
-	const CommandCtx *ctx  // CommandCtx to untrack
+	CommandCtx *ctx  // CommandCtx to untrack (its refcount is decremented)
 );
 
 // get all currently tracked CommandCtxs

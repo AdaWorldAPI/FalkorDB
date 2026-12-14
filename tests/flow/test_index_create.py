@@ -269,7 +269,25 @@ class testIndexCreationFlow():
         except ResponseError as e:
             self.env.assertContains("Invalid input '1': expected an identifier", str(e))
 
-    def test07_index_creation_undefined_identifier(self):   
+        # multiple relationship types (:A|B) are only valid for a CCH path index;
+        # every other index type consumes a single type, so a multi-type pattern
+        # must be rejected rather than silently indexing only the first type
+        multi_type_err = ("Multiple relationship types in a single index are "
+                          "only supported for CCH indexes")
+        try:
+            self.graph.query("CREATE INDEX FOR ()-[e:A|B]->() ON (e.x)")
+            self.env.assertTrue(False)
+        except ResponseError as e:
+            self.env.assertContains(multi_type_err, str(e))
+
+        # same restriction for an explicit non-CCH index-type keyword
+        try:
+            self.graph.query("CREATE FULLTEXT INDEX FOR ()-[e:A|B]->() ON (e.x)")
+            self.env.assertTrue(False)
+        except ResponseError as e:
+            self.env.assertContains(multi_type_err, str(e))
+
+    def test07_index_creation_undefined_identifier(self):
         # create index on undefined identifier
         try:
             self.graph.query("CREATE INDEX FOR (p:Person) ON (a.b)")
@@ -863,3 +881,86 @@ class testIndexCreationFlow():
         self.env.assertEqual(row_by_column["entitytype"], "NODE")
         self.env.assertEqual(row_by_column["status"], "OPERATIONAL")
 
+    def test18_fulltext_add_field_same_language_no_leak(self):
+        # adding a field to an existing fulltext index that already carries a
+        # language must not leak the language string.
+        #
+        # adding a field clones the active index (Index_Clone strdup's its
+        # language), then the create path re-applies the same language via
+        # Index_SetLanguage. Index_SetLanguage used to overwrite the existing
+        # language pointer with a fresh strdup without freeing it, orphaning the
+        # clone's copy (an 8-byte leak surfaced by the ASAN flow suite). this
+        # deterministically exercises that path - functionally a no-op, but the
+        # sanitizer build fails on the leak if it regresses.
+        label = "FTLANG"
+
+        # create a fulltext index with an explicit language, wait operational
+        # (first field: fresh index, no clone)
+        create_node_fulltext_index(self.graph, label, 'a', language='english', sync=True)
+
+        # add a second field with the SAME language: clones the now-active index
+        # and re-applies 'english' - the path that used to leak
+        create_node_fulltext_index(self.graph, label, 'b', language='english', sync=True)
+
+        # both fields are indexed, language preserved, index operational
+        res = list_indicies(self.graph, label).result_set
+        self.env.assertEqual(len(res), 1)
+        self.env.assertEqual(sorted(res[0][1]), ['a', 'b'])  # properties
+        self.env.assertEqual(res[0][3], 'english')           # language
+        self.env.assertEqual(res[0][7], 'OPERATIONAL')       # status
+
+    def test19_fulltext_option_types_are_all_validated(self):
+        # EVERY option in the map is type-checked, not just the one the
+        # validator happens to reach first.
+        #
+        # _validateOptions re-scanned the map from the top on each of its n
+        # iterations, so a 'weight' that was present answered on every one of
+        # them and nothing below it in the ladder was ever reached. That made
+        # OPTIONS {weight: 1, phonetic: 123} valid, and Index_FulltextCreate
+        # then read that integer's union as 'stringval'.
+        #
+        # phonetic and nostem are the two that reach _validateOptions past a
+        # present weight, so they are the regression cases - phonetic is the
+        # one that used to segfault the server. language and stopwords are
+        # refused earlier, by IndexOperation_ExtractLevelConfig, and a badly
+        # typed weight was caught by the old first rung too; they are here so
+        # the whole option surface is covered, not because they ever broke.
+        #
+        # An unrecognised key is NOT in this list: a stray key alongside a
+        # known one is still ignored, deliberately, because the v2 effect
+        # carries the options map whole and refusing it would make a replica
+        # skip an index its primary created. _validateOptions says why.
+        label = "FTOPT"
+
+        bad = [
+            "{weight: 1, phonetic: 123}",
+            "{weight: 1, nostem: 'yes'}",
+            "{weight: 1, language: 7}",
+            "{weight: 1, stopwords: 'the'}",
+            "{weight: 'heavy'}",
+        ]
+
+        accepted = []
+        for options in bad:
+            try:
+                self.graph.query(f"CREATE FULLTEXT INDEX FOR (n:{label}) "
+                                 f"ON (n.v) OPTIONS {options}")
+                accepted.append(options)
+            except ResponseError:
+                pass
+
+        # assertEqual rather than assertTrue: it names the offenders
+        self.env.assertEqual(accepted, [])
+
+        # a stray key alongside a known one is ignored, not refused - pinned
+        # because it is a deliberate choice, not an oversight
+        self.graph.query(f"CREATE FULLTEXT INDEX FOR (n:{label}) ON (n.w) "
+                         "OPTIONS {weight: 1, bogus: 2}")
+
+        # and the same shape, well typed throughout, is still accepted
+        self.graph.query(f"CREATE FULLTEXT INDEX FOR (n:{label}) ON (n.v) "
+                         "OPTIONS {weight: 1, phonetic: 'dm:en', nostem: true}")
+        wait_for_indices_to_sync(self.graph)
+
+        res = list_indicies(self.graph, label).result_set
+        self.env.assertEqual(len(res), 1)

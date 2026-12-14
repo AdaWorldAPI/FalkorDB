@@ -25,6 +25,7 @@
 #include "redisearch_api.h"
 #include "arithmetic/func_desc.h"
 #include "util/thpool/pool.h"
+#include "util/redis_gil.h"
 #include "commands/commands.h"
 #include "graph/graphcontext.h"
 #include "util/redis_version.h"
@@ -36,8 +37,8 @@
 #include "configuration/reconf_handler.h"
 #include "serializers/graphcontext_type.h"
 #include "arithmetic/arithmetic_expression.h"
-#include "serializers/encoder/v19/encode_v19.h"
-#include "serializers/decoders/current/v19/decode_v19.h"
+#include "serializers/encoder/v20/encode_v20.h"
+#include "serializers/decoders/current/v20/decode_v20.h"
 #include "serializers/encoder/encode_graph.h"
 #include "serializers/decoders/decode_graph.h"
 
@@ -78,6 +79,7 @@ static int _ExportAPIs
 	EXPORT_API ("RdbSaveGraph_latest",            RdbSaveGraph_latest)
 	EXPORT_API ("GraphContext_SetKey",            GraphContext_SetKey)
 	EXPORT_API ("GraphContext_Retrieve",          GraphContext_Retrieve)
+	EXPORT_API ("GraphContext_RetrieveNoTouch",   GraphContext_RetrieveNoTouch)
 	EXPORT_API ("GraphContext_RefCount",          GraphContext_RefCount)
 	EXPORT_API ("SerializerIO_FromStream",        SerializerIO_FromStream)
 	EXPORT_API ("GraphContext_MemoryUsage",       GraphContext_MemoryUsage)
@@ -86,21 +88,18 @@ static int _ExportAPIs
 	EXPORT_API ("GraphContextRedisModuleType_Get", GraphContextRedisModuleType_Get)
 	EXPORT_API ("Graph_EncodingVersion",          Graph_EncodingVersion)
 	EXPORT_API ("Graph_GetDecoder",               Graph_GetDecoder)
+	EXPORT_API ("GIL_Lock",                       GIL_Lock)
+	EXPORT_API ("GIL_Unlock",                     GIL_Unlock)
 
 #undef EXPORT_API
 
 	return REDISMODULE_OK ;
 }
 
-// starts cron and register recurring tasks
+// starts cron
+// recurring tasks are registered once the globals are initialized
 static bool _Cron_Start(void) {
-	// start CRON
-	bool res = Cron_Start();
-
-	// register recurring tasks
-	Cron_AddRecurringTasks();
-
-	return res;
+	return Cron_Start();
 }
 
 // print FalkorDB configuration
@@ -160,6 +159,12 @@ int RedisModule_OnLoad
 						REDISMODULE_APIVER_1) == REDISMODULE_ERR) {
 		return REDISMODULE_ERR;
 	}
+
+	// declare that our RDB decoders detect and handle IO errors (short reads)
+	// themselves; without this Redis panics ("short read or EOF") on the first
+	// truncated read instead of returning an error flag we can act on - e.g. a
+	// truncated RESTORE payload or a diskless-replication stream that drops
+	RedisModule_SetModuleOptions(ctx, REDISMODULE_OPTIONS_HANDLE_IO_ERRORS);
 
 	if (_ExportAPIs (ctx) != REDISMODULE_OK) {
 		return REDISMODULE_ERR ;
@@ -379,6 +384,9 @@ int RedisModule_OnLoad
 
 	// set up global variables scoped to the entire module
 	Globals_Init();
+
+	// register recurring tasks, which read the globals
+	Cron_AddRecurringTasks();
 
 	setupCrashHandlers(ctx);
 

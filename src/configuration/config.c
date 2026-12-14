@@ -8,6 +8,8 @@
 #include "config.h"
 #include "util/rmalloc.h"
 #include "util/redis_version.h"
+// for EFFECTS_VERSION, the highest payload version this build can READ
+#include "../effects/effects.h"
 #include "../deps/GraphBLAS/Include/GraphBLAS.h"
 
 #include <unistd.h>
@@ -67,6 +69,17 @@
 
 // effects replication threshold
 #define EFFECTS_THRESHOLD "EFFECTS_THRESHOLD"
+// which payload version GRAPH.EFFECT emits; reads always dispatch on the
+// version byte that arrived, so a node reads both regardless of this
+// EMIT-ONLY. This selects what GRAPH.EFFECT writes; it does NOT restrict what
+// this instance accepts. Reads always dispatch on the version byte that
+// arrived, up to the EFFECTS_VERSION ceiling compiled into effects.h, so
+// setting this to 2 does not make an instance refuse a v3 payload - and an
+// operator reading the name will expect that it does.
+#define EFFECTS_VERSION_CONFIG "EFFECTS_VERSION"
+
+// smallest effects payload worth compressing, in bytes; 0 disables
+#define EFFECTS_COMPRESSION "EFFECTS_COMPRESSION"
 
 // delay indexing
 #define DELAY_INDEXING "DELAY_INDEXING"
@@ -83,6 +96,9 @@
 // quick js runtime stack max size
 #define JS_STACK_SIZE "JS_STACK_SIZE"
 
+// milliseconds a writer waits for the graph lock before yielding the GIL
+#define WRITE_LOCK_POLL_INTERVAL "WRITE_LOCK_POLL_INTERVAL"
+
 //------------------------------------------------------------------------------
 // Configuration defaults
 //------------------------------------------------------------------------------
@@ -97,6 +113,7 @@
 #define TEMP_DIR_DEFAULT "/tmp"
 #define JS_HEAP_SIZE_DEFAULT  (256 * 1024 * 1024)  // 256 MB
 #define JS_STACK_SIZE_DEFAULT (1024 * 1024)  // 1MB
+#define WRITE_LOCK_POLL_INTERVAL_DEFAULT 5  // ms
 
 // configuration object
 typedef struct
@@ -116,12 +133,15 @@ typedef struct
 	uint64_t node_creation_buffer;	   // number of extra node creations to buffer as margin in matrices
 	bool cmd_info_on;				   // if true, the GRAPH.INFO is enabled
 	uint64_t effects_threshold;		   // replicate via effects when runtime exceeds threshold
+	uint64_t effects_version;		   // payload version GRAPH.EFFECT emits
+	uint64_t effects_compression;	   // compress effects payloads at or above this many bytes
 	uint64_t max_info_queries_count;   // maximum number of query info elements
 	bool delay_indexing;			   // delay index construction when decoding
 	char *import_folder;			   // path to import folder, used for CSV loading
 	char *temp_folder;				   // path to temp folder, used for storing temporary files
 	size_t js_heap_size;               // quickjs runtime max heap size;
 	size_t js_stack_size;              // quickjs runtime max stack size;
+	int64_t write_lock_poll_interval;  // ms a writer waits for the graph lock before yielding the GIL
 	Config_on_change cb;			   // callback function which being called when config param changed
 } RG_Config;
 
@@ -426,6 +446,21 @@ static uint64_t Config_node_creation_buffer_get(void)
 }
 
 //------------------------------------------------------------------------------
+// write lock poll interval
+//------------------------------------------------------------------------------
+
+static void Config_write_lock_poll_interval_set(
+	int64_t interval_ms)
+{
+	config.write_lock_poll_interval = interval_ms;
+}
+
+static int64_t Config_write_lock_poll_interval_get(void)
+{
+	return config.write_lock_poll_interval;
+}
+
+//------------------------------------------------------------------------------
 // cmd info
 //------------------------------------------------------------------------------
 
@@ -471,6 +506,49 @@ static void Config_effects_threshold_set(
 static uint64_t Config_effects_threshold_get(void)
 {
 	return config.effects_threshold;
+}
+
+// the payload version a new effects-buffer stamps and encodes
+//
+// Separate from EFFECTS_VERSION in effects.h, which is the highest version this
+// build can READ. The ordering constraint is always: teach every reader first,
+// then flip writers. This is the writer half, and the only thing that moves.
+// Defaults to 2, so building the v3 emitter changes nothing until an operator
+// asks for it.
+static void Config_effects_version_set(
+	uint64_t version)
+{
+	config.effects_version = version;
+}
+
+static uint64_t Config_effects_version_get(void)
+{
+	return config.effects_version;
+}
+
+//------------------------------------------------------------------------------
+// effects compression
+//------------------------------------------------------------------------------
+
+// smallest record stream worth compressing, in bytes
+//
+// A BYTE THRESHOLD, not a boolean, and 0 - the default - disables compression
+// entirely. Off by default because compression is a bandwidth trade rather
+// than a CPU one: it is worth turning on when the replication link, rather
+// than the write thread, is the constraint.
+//
+// Not a level, either. The level is fixed at 1 by the wire format; see
+// EFFECTS_V3_COMPRESSION_LEVEL.
+
+static void Config_effects_compression_set(
+	uint64_t min_bytes)
+{
+	config.effects_compression = min_bytes;
+}
+
+static uint64_t Config_effects_compression_get(void)
+{
+	return config.effects_compression;
 }
 
 //------------------------------------------------------------------------------
@@ -629,6 +707,10 @@ bool Config_Contains_field(
 	{
 		f = Config_NODE_CREATION_BUFFER;
 	}
+	else if (!(strcasecmp(field_str, WRITE_LOCK_POLL_INTERVAL)))
+	{
+		f = Config_WRITE_LOCK_POLL_INTERVAL;
+	}
 	else if (!(strcasecmp(field_str, ASYNC_DELETE)))
 	{
 		f = Config_ASYNC_DELETE;
@@ -641,9 +723,17 @@ bool Config_Contains_field(
 	{
 		f = Config_CMD_INFO_MAX_QUERY_COUNT;
 	}
+	else if (!(strcasecmp(field_str, EFFECTS_VERSION_CONFIG)))
+	{
+		f = Config_EFFECTS_VERSION;
+	}
 	else if (!(strcasecmp(field_str, EFFECTS_THRESHOLD)))
 	{
 		f = Config_EFFECTS_THRESHOLD;
+	}
+	else if (!(strcasecmp(field_str, EFFECTS_COMPRESSION)))
+	{
+		f = Config_EFFECTS_COMPRESSION;
 	}
 	else if (!(strcasecmp(field_str, DELAY_INDEXING)))
 	{
@@ -721,6 +811,9 @@ SIType Config_Field_type(
 	case Config_NODE_CREATION_BUFFER:
 		return T_INT64;
 
+	case Config_WRITE_LOCK_POLL_INTERVAL:
+		return T_INT64;
+
 	case Config_CMD_INFO:
 		return T_BOOL;
 
@@ -728,6 +821,12 @@ SIType Config_Field_type(
 		return T_INT64;
 
 	case Config_EFFECTS_THRESHOLD:
+		return T_INT64;
+
+	case Config_EFFECTS_VERSION:
+		return T_INT64;
+
+	case Config_EFFECTS_COMPRESSION:
 		return T_INT64;
 
 	case Config_DELAY_INDEXING:
@@ -815,6 +914,10 @@ const char *Config_Field_name(
 		name = NODE_CREATION_BUFFER;
 		break;
 
+	case Config_WRITE_LOCK_POLL_INTERVAL:
+		name = WRITE_LOCK_POLL_INTERVAL;
+		break;
+
 	case Config_CMD_INFO:
 		name = CMD_INFO;
 		break;
@@ -825,6 +928,14 @@ const char *Config_Field_name(
 
 	case Config_EFFECTS_THRESHOLD:
 		name = EFFECTS_THRESHOLD;
+		break;
+
+	case Config_EFFECTS_VERSION:
+		name = EFFECTS_VERSION_CONFIG;
+		break;
+
+	case Config_EFFECTS_COMPRESSION:
+		name = EFFECTS_COMPRESSION;
 		break;
 
 	case Config_DELAY_INDEXING:
@@ -909,6 +1020,9 @@ static void _Config_SetToDefaults(void)
 	// the amount of empty space to reserve for node creations in matrices
 	config.node_creation_buffer = NODE_CREATION_BUFFER_DEFAULT;
 
+	// ms a writer waits for the graph lock before yielding the GIL and retrying
+	config.write_lock_poll_interval = WRITE_LOCK_POLL_INTERVAL_DEFAULT;
+
 	// GRAPH.INFO command on/off.
 	config.cmd_info_on = CMD_INFO_DEFAULT;
 
@@ -918,6 +1032,16 @@ static void _Config_SetToDefaults(void)
 	// replicate effects if avg change time μs > effects_threshold μs
 	// 0 means always replicate via GRAPH.EFFECT
 	config.effects_threshold = 0;
+
+	// emit v2 payloads
+	//
+	// The default cannot move until every reader in a deployment accepts v3: a
+	// master emitting a version its peer cannot read is silent data loss rather
+	// than a degraded mode. So generation lands switched off, and flipping this
+	// is a separate, deliberate change.
+	config.effects_version = 2;
+	// compression off by default: a bandwidth trade, not a CPU one
+	config.effects_compression = 0;
 
 	// index entities as they're being decoded
 	config.delay_indexing = DELAY_INDEXING_DEFAULT;
@@ -1217,6 +1341,21 @@ bool Config_Option_get(
 	break;
 
 		//----------------------------------------------------------------------
+		// ms a writer waits for the graph lock before yielding the GIL
+		//----------------------------------------------------------------------
+
+	case Config_WRITE_LOCK_POLL_INTERVAL:
+	{
+		va_start(ap, field);
+		int64_t *write_lock_poll_interval = va_arg(ap, int64_t *);
+		va_end(ap);
+
+		ASSERT(write_lock_poll_interval != NULL);
+		(*write_lock_poll_interval) = Config_write_lock_poll_interval_get();
+	}
+	break;
+
+		//----------------------------------------------------------------------
 		// cmd info
 		//----------------------------------------------------------------------
 
@@ -1258,6 +1397,36 @@ bool Config_Option_get(
 
 		ASSERT(effects_threshold != NULL);
 		(*effects_threshold) = Config_effects_threshold_get();
+	}
+	break;
+
+		//----------------------------------------------------------------------
+		// effects version
+		//----------------------------------------------------------------------
+
+	case Config_EFFECTS_VERSION:
+	{
+		va_start(ap, field);
+		uint64_t *effects_version = va_arg(ap, uint64_t *);
+		va_end(ap);
+
+		ASSERT(effects_version != NULL);
+		(*effects_version) = Config_effects_version_get();
+	}
+	break;
+
+		//----------------------------------------------------------------------
+		// effects compression
+		//----------------------------------------------------------------------
+
+	case Config_EFFECTS_COMPRESSION:
+	{
+		va_start(ap, field);
+		uint64_t *effects_compression = va_arg(ap, uint64_t *);
+		va_end(ap);
+
+		ASSERT(effects_compression != NULL);
+		(*effects_compression) = Config_effects_compression_get();
 	}
 	break;
 
@@ -1624,6 +1793,28 @@ bool Config_Option_set
 		break ;
 
 		//----------------------------------------------------------------------
+		// ms a writer waits for the graph lock before yielding the GIL
+		//----------------------------------------------------------------------
+
+		case Config_WRITE_LOCK_POLL_INTERVAL:
+		{
+			// non-negative integer: a writer parks on the graph lock for at
+			// most this many ms before releasing the GIL and retrying.
+			// 0 restores the legacy behavior: a single blocking acquire that
+			// holds the GIL until the lock is granted (no slicing / yielding)
+			long long poll_interval ;
+			if (!_Config_ParseNonNegativeInteger (val, &poll_interval)) {
+				return false ;
+			}
+
+			if (Config_write_lock_poll_interval_get () != poll_interval) {
+				Config_write_lock_poll_interval_set (poll_interval) ;
+				updated = true ;
+			}
+		}
+		break ;
+
+		//----------------------------------------------------------------------
 		// cmd info
 		//----------------------------------------------------------------------
 
@@ -1674,6 +1865,53 @@ bool Config_Option_set
 			}
 			if (Config_effects_threshold_get () != threshold) {
 				Config_effects_threshold_set (threshold) ;
+				updated = true ;
+			}
+		}
+		break ;
+
+		//----------------------------------------------------------------------
+		// effects version
+		//----------------------------------------------------------------------
+
+		case Config_EFFECTS_VERSION:
+		{
+			long long version ;
+			if (!_Config_ParseNonNegativeInteger (val, &version)) {
+				return false ;
+			}
+
+			// bounded HERE rather than at the wire, so a bad value fails the
+			// operator who typed it rather than a replica that cannot read
+			// what arrived
+			//
+			// The upper bound is the compiled read ceiling, not a literal: a
+			// build must never emit a version it cannot itself read, and this
+			// way teaching the reader is the only edit. The floor is 2 - v1 is
+			// read-only, apply special-cases it and nothing writes it
+			if (version < 2 || version > EFFECTS_VERSION) {
+				return false ;
+			}
+
+			if (Config_effects_version_get () != (uint64_t)version) {
+				Config_effects_version_set ((uint64_t)version) ;
+				updated = true ;
+			}
+		}
+		break ;
+
+		//----------------------------------------------------------------------
+		// effects compression
+		//----------------------------------------------------------------------
+
+		case Config_EFFECTS_COMPRESSION:
+		{
+			long long min_bytes ;
+			if (!_Config_ParseNonNegativeInteger (val, &min_bytes)) {
+				return false ;
+			}
+			if (Config_effects_compression_get () != min_bytes) {
+				Config_effects_compression_set (min_bytes) ;
 				updated = true ;
 			}
 		}

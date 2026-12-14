@@ -183,6 +183,20 @@ static bool should_command_create_graph(GRAPH_Commands cmd) {
 	return false;
 }
 
+static bool should_command_touch_graph(GRAPH_Commands cmd) {
+	switch(cmd) {
+		case CMD_QUERY:
+		case CMD_RO_QUERY:
+		case CMD_PROFILE:
+			return true;
+		case CMD_EXPLAIN:  // only compiles a plan
+			return false;
+		default:
+			ASSERT(false);
+	}
+	return false;
+}
+
 int CommandDispatch
 (
 	RedisModuleCtx *ctx,
@@ -220,9 +234,13 @@ int CommandDispatch
 	}
 
 	bool shouldCreate = should_command_create_graph (cmd) ;
+	bool shouldTouch  = should_command_touch_graph  (cmd) ;
 	GraphContext *gc = NULL ;
-	GraphRetrieveStatus status =
-		GraphContext_Retrieve (ctx, graph_name, true, shouldCreate, false, &gc) ;
+	GraphRetrieveStatus status = shouldTouch
+		? GraphContext_Retrieve        (ctx, graph_name, true, shouldCreate,
+				false, &gc)
+		: GraphContext_RetrieveNoTouch (ctx, graph_name, true, shouldCreate,
+				false, &gc) ;
 
 	// if GraphContext is null, key access failed and an error been emitted
 	if (status == GraphRetrieve_FAILED) {
@@ -254,20 +272,30 @@ int CommandDispatch
 		? EXEC_THREAD_MAIN
 		: EXEC_THREAD_READER ;
 
+	// telemetry is node-local: log the queries this node serves to its own
+	// clients while CMD_INFO is on, so each node's stream reflects what ran on
+	// it. skip commands received from the master (the master's queries,
+	// replicated here) and AOF/RDB replay, so neither recreates this node's
+	// telemetry stream during load
+	bool info_enabled = false ;
+	Config_Option_get (Config_CMD_INFO, &info_enabled) ;
+	bool log_query = info_enabled && !is_replicated &&
+		!(flags & REDISMODULE_CTX_FLAGS_LOADING) ;
+
 	Command_Handler handler = get_command_handler (cmd) ;
 	if (exec_thread == EXEC_THREAD_MAIN) {
 		// run query on Redis main thread
 		context = CommandCtx_New (ctx, NULL, argv[0], argv[1], query, gc,
-				exec_thread, is_replicated, compact, timeout, timeout_rw,
-				received_ts, timer) ;
+				exec_thread, is_replicated, log_query, compact, timeout,
+				timeout_rw, received_ts, timer) ;
 		handler (context) ;
 	} else {
 		// run query on a dedicated thread
 		RedisModuleBlockedClient *bc = RedisGraph_BlockClient (ctx) ;
 
 		context = CommandCtx_New (NULL, bc, argv[0], argv[1], query, gc,
-				exec_thread, is_replicated, compact, timeout, timeout_rw,
-				received_ts, timer) ;
+				exec_thread, is_replicated, log_query, compact, timeout,
+				timeout_rw, received_ts, timer) ;
 
 		if (ThreadPool_AddWork (handler, context, false) == THPOOL_QUEUE_FULL) {
 			// report an error once our workers thread pool internal queue
